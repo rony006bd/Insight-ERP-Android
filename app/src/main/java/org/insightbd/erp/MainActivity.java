@@ -19,7 +19,7 @@ public final class MainActivity extends Activity {
     private static final int PICK_FILE = 110;
     private WebView web;
     private ProgressBar progress;
-    private LinearLayout root;
+    private LinearLayout root, toolbar;
     private ValueCallback<Uri[]> chooser;
     private boolean failed;
     private int dp(float n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -41,14 +41,14 @@ public final class MainActivity extends Activity {
             return insets;
         });
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
-        LinearLayout toolbar = new LinearLayout(this); toolbar.setGravity(Gravity.CENTER_VERTICAL); toolbar.setPadding(dp(6),dp(4),dp(6),dp(4)); toolbar.setBackgroundColor(Color.rgb(18,56,73));
+        toolbar = new LinearLayout(this); toolbar.setGravity(Gravity.CENTER_VERTICAL); toolbar.setPadding(dp(6),dp(4),dp(6),dp(4)); toolbar.setBackgroundColor(Color.rgb(18,56,73));
         TextView title = new TextView(this); title.setText("Insight ERP"); title.setTextColor(Color.WHITE); title.setTextSize(19); title.setTypeface(null, android.graphics.Typeface.BOLD); title.setPadding(dp(8),0,0,0);
         toolbar.addView(title,new LinearLayout.LayoutParams(0,dp(48),1)); title.setGravity(Gravity.CENTER_VERTICAL);
         button(toolbar,"Back",() -> goBack()); button(toolbar,"Home",() -> web.loadUrl(HOME)); button(toolbar,"Reload",() -> { if (failed) web.loadUrl(HOME); else web.reload(); });
-        root.addView(toolbar);
+        root.addView(toolbar); toolbar.setVisibility(View.GONE);
         progress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.setMax(100); root.addView(progress,new LinearLayout.LayoutParams(-1,dp(3)));
         web = new WebView(this); root.addView(web,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root); root.requestApplyInsets();
-        WebSettings s = web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setAllowFileAccess(false); s.setAllowContentAccess(false); s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW); s.setSupportZoom(true); s.setBuiltInZoomControls(true); s.setDisplayZoomControls(false); s.setUseWideViewPort(true); s.setLoadWithOverviewMode(true); s.setJavaScriptCanOpenWindowsAutomatically(false); s.setSupportMultipleWindows(false);
+        WebSettings s = web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setAllowFileAccess(false); s.setAllowContentAccess(false); s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW); s.setSupportZoom(true); s.setBuiltInZoomControls(true); s.setDisplayZoomControls(false); s.setUseWideViewPort(true); s.setLoadWithOverviewMode(false); s.setJavaScriptCanOpenWindowsAutomatically(false); s.setSupportMultipleWindows(false);
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
         CookieManager.getInstance().setAcceptCookie(true); CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
         web.setWebViewClient(new WebViewClient() {
@@ -63,12 +63,22 @@ public final class MainActivity extends Activity {
                 if(!trusted(Uri.parse(url))) { view.stopLoading(); return; }
                 failed=false; progress.setVisibility(View.VISIBLE);
             }
-            @Override public void onPageFinished(WebView view,String url) { progress.setVisibility(View.GONE); CookieManager.getInstance().flush(); }
+            @Override public void onPageFinished(WebView view,String url) {
+                progress.setVisibility(View.GONE); CookieManager.getInstance().flush();
+                if (!trusted(Uri.parse(url))) { toolbar.setVisibility(View.VISIBLE); return; }
+                if (failed) { toolbar.setVisibility(View.VISIBLE); return; }
+                view.evaluateJavascript("(function(){if(!document.querySelector('.login-shell .login'))return false;var s=document.getElementById('insight-android-mobile-fit');if(!s){s=document.createElement('style');s.id='insight-android-mobile-fit';s.textContent=\"@media screen and (max-width:760px){.login-shell{display:flex!important;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;min-height:100svh;height:auto!important;gap:12px;padding:14px 12px 10px;overflow:visible!important}.login-shell:after{display:none}.login-brand{width:100%;max-width:480px;flex:none;text-align:center;align-self:center;margin:0}.login-logo{width:min(200px,76%);height:58px;margin:0 auto 6px;justify-content:center}.login-logo img{width:100%;height:100%;object-fit:contain;object-position:center}.login-company{font-size:clamp(20px,5.4vw,26px);line-height:1.15;letter-spacing:-.35px;overflow-wrap:anywhere}.login-subbrand{font-size:15px;line-height:1.25;margin-top:5px}.login-tagline{font-size:10px;line-height:1.3;margin-top:6px}.login-features,.login-brand-bottom{display:none!important}.login-shell .login{width:100%;max-width:440px;flex:none;align-self:center;margin:0;padding:18px 16px 14px;border-radius:16px}.login-heading h1{font-size:23px;line-height:1.2;margin:0 0 5px}.login-heading p{font-size:13px;line-height:1.35;margin:0 0 13px}.login form{gap:9px}.login label{gap:3px;font-size:13px}.login input{height:44px;font-size:16px;margin-top:3px;padding:8px 12px}.login button{min-height:44px;font-size:15px;margin-top:3px;padding:9px 12px}.login-foot{font-size:11px;line-height:1.35;margin-top:12px;padding-top:9px}.login-copy{width:100%;max-width:480px;margin:0;padding:8px 4px 0;border:0;background:transparent;font-size:10px;line-height:1.35;gap:3px;align-self:center}.login-copy .copy-web{white-space:normal}} @media screen and (max-width:760px) and (max-height:580px){.login-shell{justify-content:flex-start;gap:9px;padding-top:10px}.login-logo{height:48px}.login-subbrand{display:none}.login-shell .login{padding-top:14px}.login-heading p{margin-bottom:8px}}\";document.head.appendChild(s);}return true;})()", result -> {
+                    if (!url.equals(view.getUrl())) return;
+                    boolean login = "true".equals(result);
+                    toolbar.setVisibility(login ? View.GONE : View.VISIBLE);
+                    if (login && !view.hasFocus()) view.post(() -> view.scrollTo(0,0));
+                });
+            }
             @Override public void onReceivedError(WebView view,WebResourceRequest req,WebResourceError error) {
-                if (req.isForMainFrame()) { failed=true; progress.setVisibility(View.GONE); Toast.makeText(MainActivity.this,"Cannot connect to ERP. Check internet and tap Reload.",Toast.LENGTH_LONG).show(); }
+                if (req.isForMainFrame()) { failed=true; toolbar.setVisibility(View.VISIBLE); progress.setVisibility(View.GONE); Toast.makeText(MainActivity.this,"Cannot connect to ERP. Check internet and tap Reload.",Toast.LENGTH_LONG).show(); }
             }
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,android.net.http.SslError error) {
-                handler.cancel(); failed=true; Toast.makeText(MainActivity.this,"ERP certificate could not be verified. Connection blocked.",Toast.LENGTH_LONG).show();
+                handler.cancel(); failed=true; toolbar.setVisibility(View.VISIBLE); Toast.makeText(MainActivity.this,"ERP certificate could not be verified. Connection blocked.",Toast.LENGTH_LONG).show();
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
