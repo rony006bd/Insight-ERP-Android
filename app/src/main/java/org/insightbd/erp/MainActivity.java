@@ -160,7 +160,7 @@ public final class MainActivity extends Activity {
                         boolean pdf=mime.equals("application/pdf");
                         if(!pdf && mime.startsWith("text/") && (disp==null || !disp.toLowerCase(java.util.Locale.ROOT).contains("attachment")))
                             throw new java.io.IOException("ERP returned an error message instead of a file.");
-                        if(c.getContentLengthLong()>MAX_DOCUMENT) throw new java.io.IOException("Document exceeds the 100 MB limit.");
+                        if(c.getContentLength()>MAX_DOCUMENT) throw new java.io.IOException("Document exceeds the 100 MB limit.");
                         filename=URLUtil.guessFileName(target.toString(),disp,mime).replaceAll("[\\\\/\\p{Cntrl}]","_");
                         if(filename.length()>180) filename=filename.substring(0,170)+(pdf?".pdf":"");
                         if(pdf && !filename.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) filename+=".pdf";
@@ -239,7 +239,7 @@ public final class MainActivity extends Activity {
                 view.setDataAndType(destination,mime);
                 view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 try { startActivity(view); }
-                catch(ActivityNotFoundException e) { message("File saved. Open it from Files using a compatible viewer."); }
+                catch(ActivityNotFoundException | SecurityException e) { message("File saved. Open it from Files using a compatible viewer."); }
             });
         },"erp-save").start();
     }
