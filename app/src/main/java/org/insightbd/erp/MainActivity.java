@@ -22,6 +22,11 @@ public final class MainActivity extends Activity {
     private LinearLayout root, toolbar;
     private ValueCallback<Uri[]> chooser;
     private boolean failed;
+    private static final int SAVE_DOCUMENT = 111;
+    private static final long MAX_DOCUMENT = 100L * 1024 * 1024;
+    private volatile boolean downloading;
+    private java.io.File pendingDocument;
+    private String pendingMime;
     private int dp(float n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private boolean trusted(Uri uri) {
         return uri != null && "https".equalsIgnoreCase(uri.getScheme())
@@ -30,6 +35,9 @@ public final class MainActivity extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        java.io.File[] oldDocuments = getCacheDir().listFiles((dir,name) -> name.startsWith("erp-doc-"));
+        if (oldDocuments != null) for (java.io.File f : oldDocuments)
+            if (System.currentTimeMillis() - f.lastModified() > 86400000L) f.delete();
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -94,10 +102,146 @@ public final class MainActivity extends Activity {
         });
         web.setDownloadListener((url,agent,disposition,mime,length) -> {
             Uri uri=Uri.parse(url);
-            if(trusted(uri)) new AlertDialog.Builder(this).setTitle("Open download in browser?").setMessage("You may need to sign in to ERP again.").setNegativeButton("Cancel",null).setPositiveButton("Open",(d,w)->openExternal(uri)).show();
-            else Toast.makeText(this,"Open the ERP website in your browser for this download.",Toast.LENGTH_LONG).show();
+            if (erpDownload(uri)) fetchDocument(uri,agent,mime,disposition);
+            else Toast.makeText(this,"Only secure ERP document downloads are supported.",Toast.LENGTH_LONG).show();
         });
         if (state == null || web.restoreState(state)==null) web.loadUrl(HOME);
+    }
+
+    private boolean erpDownload(Uri uri) {
+        return trusted(uri) && uri.getPath()!=null &&
+            (uri.getPath().equals("/erp") || uri.getPath().startsWith("/erp/"));
+    }
+    private void message(String text) {
+        Toast.makeText(this,text,Toast.LENGTH_LONG).show();
+    }
+    private void fetchDocument(Uri uri,String agent,String hintedMime,String hintedDisposition) {
+        if (downloading || pendingDocument != null) { message("Finish the current document first."); return; }
+        if (CookieManager.getInstance().getCookie(uri.toString()) == null) {
+            message("Sign in to ERP before downloading a document."); return;
+        }
+        downloading=true;
+        message("Downloading securely from ERP...");
+        new Thread(() -> {
+            java.io.File file=null;
+            try {
+                java.net.URL target=new java.net.URL(uri.toString());
+                String mime=null, filename=null;
+                boolean complete=false;
+                for(int redirects=0; redirects<=5; redirects++) {
+                    Uri next=Uri.parse(target.toString());
+                    if(!erpDownload(next)) throw new java.io.IOException("Download redirected outside ERP.");
+                    javax.net.ssl.HttpsURLConnection c=(javax.net.ssl.HttpsURLConnection)target.openConnection();
+                    try {
+                        c.setInstanceFollowRedirects(false);
+                        c.setConnectTimeout(20000); c.setReadTimeout(60000);
+                        c.setRequestProperty("Accept","*/*");
+                        if(agent!=null && !agent.isEmpty()) c.setRequestProperty("User-Agent",agent);
+                        String cookie=CookieManager.getInstance().getCookie(target.toString());
+                        if(cookie==null || cookie.isEmpty()) throw new java.io.IOException("ERP session expired. Sign in again.");
+                        c.setRequestProperty("Cookie",cookie);
+                        c.setRequestProperty("Cache-Control","no-cache");
+                        int status=c.getResponseCode();
+                        if(status==301 || status==302 || status==303 || status==307 || status==308) {
+                            String location=c.getHeaderField("Location");
+                            if(location==null) throw new java.io.IOException("Invalid download redirect.");
+                            target=new java.net.URL(target,location);
+                            continue;
+                        }
+                        if(status==401 || status==403) throw new java.io.IOException("ERP denied access. Sign in again or check your document permissions.");
+                        if(status!=200) throw new java.io.IOException("ERP download failed (HTTP "+status+").");
+                        String type=c.getContentType();
+                        mime=type==null?"application/octet-stream":type.split(";")[0].trim().toLowerCase(java.util.Locale.ROOT);
+                        if(mime.equals("text/html") || mime.equals("application/xhtml+xml") || mime.equals("application/json"))
+                            throw new java.io.IOException("ERP returned a web page instead of a document. Sign in again and retry.");
+                        String disp=c.getHeaderField("Content-Disposition");
+                        if(disp==null) disp=hintedDisposition;
+                        if(mime.equals("application/octet-stream") && hintedMime!=null && hintedMime.equalsIgnoreCase("application/pdf")) mime="application/pdf";
+                        boolean pdf=mime.equals("application/pdf");
+                        if(!pdf && mime.startsWith("text/") && (disp==null || !disp.toLowerCase(java.util.Locale.ROOT).contains("attachment")))
+                            throw new java.io.IOException("ERP returned an error message instead of a file.");
+                        if(c.getContentLengthLong()>MAX_DOCUMENT) throw new java.io.IOException("Document exceeds the 100 MB limit.");
+                        filename=URLUtil.guessFileName(target.toString(),disp,mime).replaceAll("[\\\\/\\p{Cntrl}]","_");
+                        if(filename.length()>180) filename=filename.substring(0,170)+(pdf?".pdf":"");
+                        if(pdf && !filename.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) filename+=".pdf";
+                        file=java.io.File.createTempFile("erp-doc-",".tmp",getCacheDir());
+                        try(java.io.BufferedInputStream in=new java.io.BufferedInputStream(c.getInputStream());
+                            java.io.FileOutputStream out=new java.io.FileOutputStream(file)) {
+                            if(pdf) {
+                                in.mark(1024);
+                                byte[] prefix=new byte[5]; int n=0;
+                                while(n<5) { int r=in.read(prefix,n,5-n); if(r<0) break; n+=r; }
+                                in.reset();
+                                if(n!=5 || !"%PDF-".equals(new String(prefix,java.nio.charset.StandardCharsets.US_ASCII)))
+                                    throw new java.io.IOException("ERP did not return a valid PDF file.");
+                            }
+                            byte[] buffer=new byte[32768]; long total=0; int count;
+                            while((count=in.read(buffer))!=-1) {
+                                total+=count;
+                                if(total>MAX_DOCUMENT) throw new java.io.IOException("Document exceeds the 100 MB limit.");
+                                out.write(buffer,0,count);
+                            }
+                            if(total==0) throw new java.io.IOException("ERP returned an empty file.");
+                        }
+                        complete=true;
+                        break;
+                    } finally { c.disconnect(); }
+                }
+                if(!complete) throw new java.io.IOException("Too many download redirects.");
+                final java.io.File ready=file;
+                final String readyMime=mime, readyName=filename;
+                runOnUiThread(() -> {
+                    downloading=false;
+                    if(isFinishing() || isDestroyed()) { ready.delete(); return; }
+                    pendingDocument=ready; pendingMime=readyMime;
+                    Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    save.addCategory(Intent.CATEGORY_OPENABLE);
+                    save.setType(readyMime);
+                    save.putExtra(Intent.EXTRA_TITLE,readyName);
+                    try { startActivityForResult(save,SAVE_DOCUMENT); }
+                    catch(ActivityNotFoundException e) { ready.delete(); pendingDocument=null; message("No Android file picker is available."); }
+                });
+            } catch(Exception ex) {
+                if(file!=null) file.delete();
+                final String why=ex instanceof java.io.IOException && ex.getMessage()!=null &&
+                    !ex.getMessage().contains("https://") ? ex.getMessage() : "Download failed. Check connection and sign in again.";
+                runOnUiThread(() -> { downloading=false; if(!isFinishing() && !isDestroyed()) message(why); });
+            }
+        },"erp-download").start();
+    }
+    private void saveDocument(int result,Intent data) {
+        final java.io.File source=pendingDocument;
+        final String mime=pendingMime;
+        pendingDocument=null; pendingMime=null;
+        if(source==null) return;
+        if(result!=RESULT_OK || data==null || data.getData()==null) { source.delete(); return; }
+        final Uri destination=data.getData();
+        if(!"content".equals(destination.getScheme())) { source.delete(); message("Invalid save location."); return; }
+        downloading=true;
+        new Thread(() -> {
+            boolean success=false;
+            try(java.io.InputStream in=new java.io.FileInputStream(source);
+                java.io.OutputStream out=getContentResolver().openOutputStream(destination,"w")) {
+                if(out==null) throw new java.io.IOException();
+                byte[] buf=new byte[32768]; int n;
+                while((n=in.read(buf))!=-1) out.write(buf,0,n);
+                out.flush(); success=true;
+            } catch(Exception ignored) { success=false; }
+            finally { source.delete(); }
+            final boolean saved=success;
+            runOnUiThread(() -> {
+                downloading=false;
+                if(isFinishing() || isDestroyed()) return;
+                if(!saved) { message("Could not save the document. Delete any incomplete copy and retry."); return; }
+                message("Document saved.");
+                if("application/vnd.android.package-archive".equals(mime)) return;
+                Intent view=new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(destination,mime);
+                view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try { startActivity(view); }
+                catch(ActivityNotFoundException e) { message("File saved. Open it from Files using a compatible viewer."); }
+            });
+        },"erp-save").start();
     }
     private void button(LinearLayout layout,String label,Runnable action) { Button b=new Button(this,null,android.R.attr.borderlessButtonStyle); b.setText(label); b.setAllCaps(false); b.setTextColor(Color.WHITE); b.setMinWidth(0); b.setMinimumWidth(0); b.setPadding(dp(8),0,dp(8),0); b.setOnClickListener(v->action.run()); layout.addView(b,new LinearLayout.LayoutParams(-2,dp(48))); }
     private void openExternal(Uri uri) {
@@ -108,11 +252,11 @@ public final class MainActivity extends Activity {
         if (scheme==null || !(scheme.equalsIgnoreCase("https") || scheme.equalsIgnoreCase("mailto") || scheme.equalsIgnoreCase("tel"))) return;
         new AlertDialog.Builder(this).setTitle("Open outside ERP?").setMessage(uri.toString()).setNegativeButton("Cancel",null).setPositiveButton("Open",(d,w)->openExternal(uri)).show();
     }
-    @Override protected void onActivityResult(int request,int result,Intent data) { super.onActivityResult(request,result,data); if(request==PICK_FILE && chooser!=null) { chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result,data)); chooser=null; } }
+    @Override protected void onActivityResult(int request,int result,Intent data) { super.onActivityResult(request,result,data); if(request==SAVE_DOCUMENT) { saveDocument(result,data); return; } if(request==PICK_FILE && chooser!=null) { chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result,data)); chooser=null; } }
     private void goBack() { if (web.canGoBack()) web.goBack(); else new AlertDialog.Builder(this).setTitle("Close Insight ERP?").setNegativeButton("Cancel",null).setPositiveButton("Close",(d,w)->finish()).show(); }
     @Override public void onBackPressed() { goBack(); }
     @Override protected void onSaveInstanceState(Bundle state) { web.saveState(state); super.onSaveInstanceState(state); }
     @Override protected void onPause() { web.onPause(); CookieManager.getInstance().flush(); super.onPause(); }
     @Override protected void onResume() { super.onResume(); if(web!=null)web.onResume(); }
-    @Override protected void onDestroy() { if(chooser!=null) { chooser.onReceiveValue(null); chooser=null; } if(web!=null) { root.removeView(web); web.destroy(); } super.onDestroy(); }
+    @Override protected void onDestroy() { if(pendingDocument!=null) { pendingDocument.delete(); pendingDocument=null; } if(chooser!=null) { chooser.onReceiveValue(null); chooser=null; } if(web!=null) { root.removeView(web); web.destroy(); } super.onDestroy(); }
 }
